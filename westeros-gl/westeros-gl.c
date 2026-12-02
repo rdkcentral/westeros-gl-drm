@@ -360,9 +360,11 @@ typedef struct _NativeWindowItem
    int height;
    bool dirty;
    #ifdef USE_REFRESH_LOCK
-   bool active;
-   pthread_mutex_t mutexRefresh;
    pthread_cond_t condRefresh;
+   uint64_t refreshSequence;
+   unsigned int refreshUsers;
+   bool swapInProgress;
+   bool refreshClosing;
    #endif
 } NativeWindowItem;
 
@@ -5378,6 +5380,22 @@ static void wstTermCtx( WstGLCtx *ctx )
 {
    if ( ctx )
    {
+      #ifdef USE_REFRESH_LOCK
+      NativeWindowItem *nw;
+      for ( nw= ctx->nwFirst; nw; nw= nw->next )
+      {
+         nw->refreshClosing= true;
+         pthread_cond_broadcast( &nw->condRefresh );
+      }
+      for ( nw= ctx->nwFirst; nw; nw= nw->next )
+      {
+         while ( nw->refreshUsers )
+         {
+            pthread_cond_wait( &nw->condRefresh, &gMutex );
+         }
+      }
+      #endif
+
       if ( gVideoServer )
       {
          wstTermVideoServer( gVideoServer );
@@ -5816,6 +5834,15 @@ static void wstSelectRate( WstGLCtx *ctx, int rateNum, int rateDenom )
    }
 }
 
+static bool wstWindowReadyForRefresh( NativeWindowItem *nw )
+{
+   return nw->dirty
+          #ifdef USE_REFRESH_LOCK
+          && !nw->swapInProgress
+          #endif
+          ;
+}
+
 static bool wstCheckPlanes( WstGLCtx *ctx, long long vblankTime, long long vblankInterval )
 {
    bool dirty= false;
@@ -5832,7 +5859,7 @@ static bool wstCheckPlanes( WstGLCtx *ctx, long long vblankTime, long long vblan
    nw= gCtx->nwFirst;
    while( nw )
    {
-      if ( nw->dirty )
+      if ( wstWindowReadyForRefresh( nw ) )
       {
          dirty= true;
       }
@@ -5932,31 +5959,14 @@ static void wstReleasePreviousBuffers( WstGLCtx *ctx )
 }
 
 #ifdef USE_REFRESH_LOCK
-static void wstWindowsRefreshStart( WstGLCtx *ctx )
+static void wstWindowsRefreshSignal( WstGLCtx *ctx )
 {
    NativeWindowItem *nw;
-   nw= gCtx->nwFirst;
+   nw= ctx->nwFirst;
    while( nw )
    {
-      if ( nw->active )
-      {
-         pthread_mutex_lock( &nw->mutexRefresh );
-         pthread_cond_signal( &nw->condRefresh );
-         pthread_mutex_unlock( &nw->mutexRefresh );
-      }
-      nw= nw->next;
-   }
-}
-
-static void wstWindowsRefreshStop( WstGLCtx *ctx )
-{
-   NativeWindowItem *nw;
-   nw= gCtx->nwFirst;
-   while( nw )
-   {
-      pthread_mutex_lock( &nw->mutexRefresh );
-      nw->active= true;
-      pthread_mutex_unlock( &nw->mutexRefresh );
+      ++nw->refreshSequence;
+      pthread_cond_broadcast( &nw->condRefresh );
       nw= nw->next;
    }
 }
@@ -6030,8 +6040,7 @@ static void *wstRefreshThread( void *arg )
          #ifdef USE_REFRESH_LOCK
          if ( g_useRefreshLock )
          {
-            wstWindowsRefreshStart( ctx );
-            wstWindowsRefreshStop( ctx );
+            wstWindowsRefreshSignal( ctx );
          }
          #endif
          #ifdef USE_EXTERNAL_STATS
@@ -6548,7 +6557,7 @@ static void wstSwapDRMBuffersAtomic( WstGLCtx *ctx )
       nw= gCtx->nwFirst;
       while( nw )
       {
-         if ( nw->dirty )
+         if ( wstWindowReadyForRefresh( nw ) )
          {
             TRACE3("nw %p dirty", nw);
             gs= (struct gbm_surface*)nw->nativeWindow;
@@ -7033,15 +7042,22 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
       nw= gCtx->nwFirst;
       while( nw )
       {
-         if ( nw->dirty )
+         if ( wstWindowReadyForRefresh( nw ) )
          {
             TRACE3("nw %p dirty", nw);
-            nw->prevBo= nw->bo;
-            nw->prevFbId= nw->fbId;
             gs= (struct gbm_surface*)nw->nativeWindow;
             if ( gs )
             {
+               uint32_t fbId;
+
+               errno= 0;
                bo= gbm_surface_lock_front_buffer(gs);
+               if ( !bo )
+               {
+                  ERROR("wstSwapDRMBuffers: gbm_surface_lock_front_buffer failed: surface %p errno %d", gs, errno);
+                  goto exit;
+               }
+
                wstUpdateResources( WSTRES_BO_GRAPHICS, true, (long long)bo, __LINE__);
 
                handle= gbm_bo_get_handle(bo).u32;
@@ -7054,12 +7070,28 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
                                  32,
                                  stride,
                                  handle,
-                                 &nw->fbId );
+                                 &fbId );
                 if ( rc )
                 {
-                   ERROR("wstSwapDRMBuffers: drmModeAddFB rc %d errno %d", rc, errno);
+                   int err= errno;
+                   ERROR("wstSwapDRMBuffers: drmModeAddFB rc %d errno %d: fd %d mode %ux%u depth 32 bpp 32 pitch %u handle 0x%x bo %p size %ux%u format 0x%08x window %dx%d modeSet %d",
+                         rc, err, ctx->drmFd, ctx->modeInfo->hdisplay, ctx->modeInfo->vdisplay,
+                         stride, handle, bo, gbm_bo_get_width(bo), gbm_bo_get_height(bo),
+                         gbm_bo_get_format(bo), nw->width, nw->height, ctx->modeSet);
+
+                   #ifdef USE_GBM_MODIFIERS
+                   ERROR("wstSwapDRMBuffers: GBM buffer modifier 0x%016llx",
+                         (unsigned long long)gbm_bo_get_modifier(bo));
+                   #endif
+
+                   wstUpdateResources( WSTRES_BO_GRAPHICS, false, (long long)bo, __LINE__);
+                   gbm_surface_release_buffer( gs, bo );
                    goto exit;
                 }
+
+                nw->prevBo= nw->bo;
+                nw->prevFbId= nw->fbId;
+                nw->fbId= fbId;
                 wstUpdateResources( WSTRES_FB_GRAPHICS, true, nw->fbId, __LINE__);
                 nw->bo= bo;
 
@@ -7337,7 +7369,7 @@ done:
       nw= gCtx->nwFirst;
       while( nw )
       {
-         if ( nw->dirty )
+         if ( wstWindowReadyForRefresh( nw ) )
          {
             nw->dirty= false;
             TRACE3("nw %p dirty, set dirty false", nw);
@@ -7661,7 +7693,9 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
       #ifdef USE_REFRESH_LOCK
       if ( g_useRefreshLock )
       {
+         uint64_t refreshSequence;
          nwIter= 0;
+         pthread_mutex_lock( &gMutex );
          if ( gCtx && gCtx->isMaster )
          {
             nwIter= gCtx->nwFirst;
@@ -7676,20 +7710,53 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
          }
          if ( nwIter )
          {
-            if ( gRealGLFlush ) gRealGLFlush();
-            if ( gRealGLFinish ) gRealGLFinish();
-            result= gRealEGLSwapBuffers( dpy, surface );
-            pthread_mutex_lock( &nwIter->mutexRefresh );
-            pthread_cond_wait( &nwIter->condRefresh, &nwIter->mutexRefresh );
-        } else {
-             result= gRealEGLSwapBuffers( dpy, surface );
+            refreshSequence= nwIter->refreshSequence;
+            ++nwIter->refreshUsers;
+            while ( !nwIter->refreshClosing &&
+                    ( refreshSequence == nwIter->refreshSequence ||
+                      nwIter->swapInProgress || nwIter->dirty ) )
+            {
+               pthread_cond_wait( &nwIter->condRefresh, &gMutex );
+            }
+
+            if ( !nwIter->refreshClosing )
+            {
+               /* Keep refresh processing active while EGL may wait for a free buffer. */
+               nwIter->swapInProgress= true;
+               pthread_mutex_unlock( &gMutex );
+
+               if ( gRealGLFlush ) gRealGLFlush();
+               if ( gRealGLFinish ) gRealGLFinish();
+
+               result= gRealEGLSwapBuffers( dpy, surface );
+
+               pthread_mutex_lock( &gMutex );
+
+               if ( result != EGL_TRUE )
+               {
+                  ERROR("eglSwapBuffers: nw %p failed; EGL error available to caller",
+                        nwIter);
+               }
+               if ( result == EGL_TRUE && !nwIter->refreshClosing )
+               {
+                  TRACE3("mark nw %p dirty", nwIter);
+                  gCtx->dirty= true;
+                  nwIter->dirty= true;
+               }
+               nwIter->swapInProgress= false;
+            }
+            else
+            {
+               ERROR("eglSwapBuffers: native window is closing while waiting for refresh");
+            }
+            --nwIter->refreshUsers;
+            pthread_cond_broadcast( &nwIter->condRefresh );
+            pthread_mutex_unlock( &gMutex );
          }
-         if ( nwIter )
+         else
          {
-            TRACE3("mark nw %p dirty", nwIter);
-            gCtx->dirty= true;
-            nwIter->dirty= true;
-            pthread_mutex_unlock( &nwIter->mutexRefresh );
+            pthread_mutex_unlock( &gMutex );
+            result= gRealEGLSwapBuffers( dpy, surface );
          }
       }
       else
@@ -8304,7 +8371,6 @@ void* WstGLCreateNativeWindow( WstGLCtx *ctx, int x, int y, int width, int heigh
       if ( nwItem )
       {
          #ifdef USE_REFRESH_LOCK
-         pthread_mutex_init( &nwItem->mutexRefresh, 0 );
          pthread_cond_init( &nwItem->condRefresh, 0);
          #endif
 
@@ -8427,6 +8493,14 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
          {
             if ( nwIter->nativeWindow == nativeWindow )
             {
+               #ifdef USE_REFRESH_LOCK
+               nwIter->refreshClosing= true;
+               pthread_cond_broadcast( &nwIter->condRefresh );
+               while ( nwIter->refreshUsers )
+               {
+                  pthread_cond_wait( &nwIter->condRefresh, &gMutex );
+               }
+               #endif
                if ( nwIter->prevBo )
                {
                   gbm_surface_release_buffer(gs, nwIter->prevBo);
@@ -8452,7 +8526,6 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
                   ctx->nwLast= nwPrev;
                }
                #ifdef USE_REFRESH_LOCK
-               pthread_mutex_destroy( &nwIter->mutexRefresh );
                pthread_cond_destroy( &nwIter->condRefresh );
                #endif
                free( nwIter );
