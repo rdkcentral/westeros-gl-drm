@@ -8496,11 +8496,28 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
                #ifdef USE_REFRESH_LOCK
                nwIter->refreshClosing= true;
                pthread_cond_broadcast( &nwIter->condRefresh );
-               while ( nwIter->refreshUsers )
+               if ( nwIter->refreshUsers )
                {
-                  pthread_cond_wait( &nwIter->condRefresh, &gMutex );
+                  NativeWindowItem *nwScan;
+                  DEBUG("waiting for nw %p refresh users %d to finish",
+                        nwIter, nwIter->refreshUsers);
+
+                  while ( nwIter->refreshUsers )
+                  {
+                     pthread_cond_wait( &nwIter->condRefresh, &gMutex );
+                  }
+
+                  // The gMutex may have been unlocked waiting for the refresh to finish,
+                  // which meant the ctx->nwFirst list could have been modified.  So we
+                  // need to re-find the previous native window item in the list.
+                  nwPrev= 0;
+                  for ( nwScan= ctx->nwFirst; nwScan && nwScan != nwIter; nwScan= nwScan->next )
+                  {
+                     nwPrev= nwScan;
+                  }
                }
                #endif
+
                if ( nwIter->prevBo )
                {
                   gbm_surface_release_buffer(gs, nwIter->prevBo);
