@@ -1999,6 +1999,28 @@ static void *wstVideoServerConnectionThread( void *arg )
                   {
                      wstDumpMessage( mbody, len );
                   }
+                  if ( !conn->videoPlane &&
+                       (id == 'F' || id == 'H' || id == 'S' || id == 'P' || id == 'I' ||
+                        id == 'A' || id == 'W' || id == 'R' || id == 'K' || id == 'E') )
+                  {
+                     ERROR("video message %c received before video plane initialization", id);
+                     if ( fd0 >= 0 )
+                     {
+                        close( fd0 );
+                        fd0= -1;
+                     }
+                     if ( fd1 >= 0 )
+                     {
+                        close( fd1 );
+                        fd1= -1;
+                     }
+                     if ( fd2 >= 0 )
+                     {
+                        close( fd2 );
+                        fd2= -1;
+                     }
+                     continue;
+                  }
                   switch( id )
                   {
                      case 'F':
