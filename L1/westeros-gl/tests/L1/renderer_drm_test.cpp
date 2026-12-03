@@ -506,12 +506,12 @@ TEST_F(RendererDRM, LegacyGraphicsSetPlaneFailureStillConsumesItsPageEvent)
     EXPECT_EQ(1u, RendererDRMCalls()->planeCount); EXPECT_EQ(1u, RendererDRMCalls()->events);
     EXPECT_EQ(0, RendererDRMGetState().flipPending); EXPECT_EQ(901u, RendererDRMGetState().fb);
 }
-TEST_F(RendererDRM, LegacyFramebufferFailureExitsBeforeModesetAndRetainsDirty)
+TEST_F(RendererDRM, LegacyFramebufferFailureExitsBeforeModesetAndClearsDirty)
 {
     Configure(false); RendererDRMFailures()->addFBResult = -1; RendererDRMSwap(false);
     EXPECT_EQ(0u, RendererDRMCalls()->pageFlips); EXPECT_EQ(0u, RendererDRMCalls()->setCrtcCount);
     EXPECT_EQ(0u, RendererDRMGetState().fb); EXPECT_EQ(0u, RendererDRMGetState().bo);
-    EXPECT_TRUE(RendererDRMGetState().windowDirty);
+    EXPECT_FALSE(RendererDRMGetState().windowDirty);
     ASSERT_EQ(1u, RendererDRMCalls()->releases); EXPECT_EQ(1u, RendererDRMCalls()->releasedBO[0]);
     EXPECT_EQ(0u, RendererDRMCalls()->outstandingBO);
 }
@@ -527,7 +527,7 @@ TEST_F(RendererDRM, LegacyFramebufferFailureReleasesNewBoAndKeepsOldFramebuffer)
     EXPECT_EQ(1u, t.outstandingBO); EXPECT_EQ(1u, t.outstandingFB); EXPECT_EQ(0u, t.rmCount);
     EXPECT_EQ(1u, t.pageFlips); EXPECT_EQ(0u, t.setCrtcCount);
     EXPECT_EQ(901u, s.fb); EXPECT_EQ(1u, s.bo);
-    EXPECT_EQ(0u, s.previousFB); EXPECT_EQ(0u, s.previousBO); EXPECT_TRUE(s.windowDirty);
+    EXPECT_EQ(0u, s.previousFB); EXPECT_EQ(0u, s.previousBO); EXPECT_FALSE(s.windowDirty);
 }
 TEST_F(RendererDRM, LegacyCrtcFailureDoesNotMarkModeSetOrClearDirty)
 {

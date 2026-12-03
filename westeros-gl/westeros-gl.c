@@ -7055,6 +7055,7 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
                if ( !bo )
                {
                   ERROR("wstSwapDRMBuffers: gbm_surface_lock_front_buffer failed: surface %p errno %d", gs, errno);
+                  nw->dirty = false;
                   goto exit;
                }
 
@@ -7086,6 +7087,7 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
 
                    wstUpdateResources( WSTRES_BO_GRAPHICS, false, (long long)bo, __LINE__);
                    gbm_surface_release_buffer( gs, bo );
+                   nw->dirty = false;
                    goto exit;
                 }
 
@@ -8499,8 +8501,8 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
                if ( nwIter->refreshUsers )
                {
                   NativeWindowItem *nwScan;
-                  DEBUG("waiting for nw %p refresh users %d to finish",
-                        nwIter, nwIter->refreshUsers);
+                  TRACE3("waiting for nw %p refresh users %d to finish",
+                         nwIter, nwIter->refreshUsers);
 
                   while ( nwIter->refreshUsers )
                   {
