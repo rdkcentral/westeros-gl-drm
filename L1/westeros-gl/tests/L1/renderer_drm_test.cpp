@@ -506,14 +506,28 @@ TEST_F(RendererDRM, LegacyGraphicsSetPlaneFailureStillConsumesItsPageEvent)
     EXPECT_EQ(1u, RendererDRMCalls()->planeCount); EXPECT_EQ(1u, RendererDRMCalls()->events);
     EXPECT_EQ(0, RendererDRMGetState().flipPending); EXPECT_EQ(901u, RendererDRMGetState().fb);
 }
-TEST_F(RendererDRM, LegacyFramebufferFailureExitsBeforeModesetAndRetainsDirty)
+TEST_F(RendererDRM, LegacyFramebufferFailureExitsBeforeModesetAndClearsDirty)
 {
     Configure(false); RendererDRMFailures()->addFBResult = -1; RendererDRMSwap(false);
     EXPECT_EQ(0u, RendererDRMCalls()->pageFlips); EXPECT_EQ(0u, RendererDRMCalls()->setCrtcCount);
     EXPECT_EQ(0u, RendererDRMGetState().fb); EXPECT_EQ(0u, RendererDRMGetState().bo);
-    EXPECT_TRUE(RendererDRMGetState().windowDirty);
-    // Production does not release the locked BO on this error; fixture reclaims it after assertions.
-    EXPECT_EQ(0u, RendererDRMCalls()->releases); EXPECT_EQ(1u, RendererDRMCalls()->outstandingBO);
+    EXPECT_FALSE(RendererDRMGetState().windowDirty);
+    ASSERT_EQ(1u, RendererDRMCalls()->releases); EXPECT_EQ(1u, RendererDRMCalls()->releasedBO[0]);
+    EXPECT_EQ(0u, RendererDRMCalls()->outstandingBO);
+}
+TEST_F(RendererDRM, LegacyFramebufferFailureReleasesNewBoAndKeepsOldFramebuffer)
+{
+    Configure(false); RendererDRMSwap(false);
+    ASSERT_EQ(901u, RendererDRMGetState().fb); ASSERT_EQ(1u, RendererDRMGetState().bo);
+    auto o = RendererDRMGetOptions(); o.windowDirty = true; RendererDRMConfigure(o);
+    RendererDRMFailures()->addFBResult = -1; RendererDRMSwap(false);
+    const auto &t = *RendererDRMCalls(); const auto s = RendererDRMGetState();
+    EXPECT_EQ(2u, t.locks); EXPECT_EQ(2u, t.addFBCount);
+    ASSERT_EQ(1u, t.releases); EXPECT_EQ(2u, t.releasedBO[0]);
+    EXPECT_EQ(1u, t.outstandingBO); EXPECT_EQ(1u, t.outstandingFB); EXPECT_EQ(0u, t.rmCount);
+    EXPECT_EQ(1u, t.pageFlips); EXPECT_EQ(0u, t.setCrtcCount);
+    EXPECT_EQ(901u, s.fb); EXPECT_EQ(1u, s.bo);
+    EXPECT_EQ(0u, s.previousFB); EXPECT_EQ(0u, s.previousBO); EXPECT_FALSE(s.windowDirty);
 }
 TEST_F(RendererDRM, LegacyCrtcFailureDoesNotMarkModeSetOrClearDirty)
 {
