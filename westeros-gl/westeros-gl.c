@@ -5062,7 +5062,7 @@ static WstGLCtx *wstInitCtx( void )
          if ( ctx->crtc && ctx->crtc->mode_valid )
          {
             ctx->modeCurrent= ctx->crtc->mode;
-            INFO("wstInitCtx: current mode %dx%d@%d", ctx->crtc->mode.hdisplay, ctx->crtc->mode.vdisplay, ctx->crtc->mode.vrefresh );
+            INFO("wstInitCtx: TestingMSI current mode %dx%d@%d", ctx->crtc->mode.hdisplay, ctx->crtc->mode.vdisplay, ctx->crtc->mode.vrefresh );
 
             for( j= 0; j < res->count_crtcs; ++j )
             {
