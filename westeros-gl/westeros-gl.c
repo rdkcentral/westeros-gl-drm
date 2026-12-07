@@ -3091,9 +3091,19 @@ static void wstDisplayServerSendResponse( DisplayServerConnection *conn )
    len= 0;
    mbody[len++]= 'D';
    mbody[len++]= 'S';
+   /*
    mbody[len++]= conn->responseLen+1;
    strncpy( &mbody[len], conn->response, conn->responseLen+1 );
    len += (conn->responseLen+1);
+   */
+   /* Keep the length byte and the NUL terminator within mbody[256+3]. */
+   {
+      int textLen= (conn->responseLen > 254) ? 254 : conn->responseLen;
+      mbody[len++]= textLen+1;
+      memcpy( &mbody[len], conn->response, textLen );
+      mbody[len+textLen]= '\0';
+      len += (textLen+1);
+   }
 
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
@@ -3272,7 +3282,8 @@ static void wstDisplayServerProcessMessage( DisplayServerConnection *conn, int m
                               gCtx->dirty= true;
                               gCtx->forceDirty= true;
                            }
-                           sprintf( conn->response, "%d: %s %s", (result ? 0 : -1), "set mode", tok );
+                           //sprintf( conn->response, "%d: %s %s", (result ? 0 : -1), "set mode", tok );
+			   snprintf( conn->response, sizeof(conn->response), "%d: %s %s", (result ? 0 : -1), "set mode", tok );
                         }
                         else
                         {
