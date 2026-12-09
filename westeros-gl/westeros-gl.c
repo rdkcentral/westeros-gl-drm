@@ -37,6 +37,7 @@
 #include <linux/netlink.h>
 #include <time.h>
 #include <unistd.h>
+#include <grp.h>
 
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
@@ -2714,6 +2715,33 @@ exit:
    return 0;
 }
 
+static void skySetSocketGroupAccess( const char *socketPath, const char *groupName )
+{
+   struct group grp, *result = NULL;
+   char groupBuf[512];
+   gid_t gid = -1;
+
+   if (getgrnam_r(groupName, &grp, groupBuf, sizeof(groupBuf), &result) < 0)
+   {
+      ERROR("skySetSocketPermissions: failed to get gid for group '%s': errno %d",
+            groupName, errno);
+   }
+   else
+   {
+      gid = result->gr_gid;
+
+      if ( chmod(socketPath, 0775) < 0 )
+      {
+         ERROR("wstInitServiceServer: Error: failed to chmod '%s' to 0775: errno %d", socketPath, errno );
+      }
+
+      if ( chown(socketPath, -1, gid) < 0 )
+      {
+         ERROR("wstInitServiceServer: Error: failed to change gid of '%s' to %d: errno %d", socketPath, gid, errno );
+      }
+   }
+}
+
 static bool wstInitServiceServer( const char *name, WstServerCtx **newServer )
 {
    bool result= false;
@@ -2791,6 +2819,9 @@ static bool wstInitServiceServer( const char *name, WstServerCtx **newServer )
       ERROR("wstInitServiceServer: Error: bind failed for socket: errno %d", errno );
       goto exit;
    }
+
+   /* [Sky] change the group id of the socket to 'video' as well and set full group access permissions */
+   skySetSocketGroupAccess(server->addr.sun_path, "video");
 
    rc= listen(server->socketFd, 1);
    if ( rc < 0 )
