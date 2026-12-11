@@ -1538,31 +1538,13 @@ static void wstDumpMessage( char *p, int len)
    if ( col > 0 ) fprintf(stderr, "\n");
 }
 
-static ssize_t wstSendMessageNonBlocking( int fd, struct msghdr *msg, size_t expected )
-{
-   ssize_t sent;
-
-   do
-   {
-      sent= sendmsg( fd, msg, MSG_NOSIGNAL|MSG_DONTWAIT );
-   }
-   while ( (sent < 0) && (errno == EINTR) );
-
-   if ( sent != (ssize_t)expected )
-   {
-      shutdown( fd, SHUT_RDWR );
-   }
-
-   return sent;
-}
-
 static void wstVideoServerSendRefreshRate( VideoServerConnection *conn, int rate )
 {
    struct msghdr msg;
    struct iovec iov[1];
    unsigned char mbody[4+4];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1584,7 +1566,11 @@ static void wstVideoServerSendRefreshRate( VideoServerConnection *conn, int rate
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -1601,7 +1587,7 @@ static void wstVideoServerSendBufferRelease( VideoServerConnection *conn, int bu
    struct iovec iov[1];
    unsigned char mbody[4+4];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1623,7 +1609,11 @@ static void wstVideoServerSendBufferRelease( VideoServerConnection *conn, int bu
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -1639,7 +1629,7 @@ static void wstVideoServerSendStatus( VideoServerConnection *conn, long long dis
    struct iovec iov[1];
    unsigned char mbody[4+8+4];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1662,7 +1652,11 @@ static void wstVideoServerSendStatus( VideoServerConnection *conn, long long dis
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -1678,7 +1672,7 @@ static void wstVideoServerSendUnderflow( VideoServerConnection *conn, long long 
    struct iovec iov[1];
    unsigned char mbody[4+8];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1700,7 +1694,11 @@ static void wstVideoServerSendUnderflow( VideoServerConnection *conn, long long 
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -1716,7 +1714,7 @@ static void wstVideoServerSendZoomMode( VideoServerConnection *conn, WstGLCtx *c
    struct iovec iov[1];
    unsigned char mbody[4+4+4+4];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1740,7 +1738,11 @@ static void wstVideoServerSendZoomMode( VideoServerConnection *conn, WstGLCtx *c
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -1758,7 +1760,7 @@ static void wstVideoServerSendDebugLevel( VideoServerConnection *conn, int debug
    struct iovec iov[1];
    unsigned char mbody[4+4];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1780,7 +1782,11 @@ static void wstVideoServerSendDebugLevel( VideoServerConnection *conn, int debug
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -1797,7 +1803,7 @@ static void wstVideoServerSendAuthResponse( VideoServerConnection *conn, int sta
    struct iovec iov[1];
    unsigned char mbody[4+4+4];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -1820,7 +1826,11 @@ static void wstVideoServerSendAuthResponse( VideoServerConnection *conn, int sta
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen == len )
    {
@@ -3022,7 +3032,7 @@ static void wstDisplayServerSendResponse( DisplayServerConnection *conn )
    struct iovec iov[1];
    unsigned char mbody[256+3];
    int len;
-   ssize_t sentLen;
+   int sentLen;
 
    pthread_mutex_lock( &conn->mutex );
 
@@ -3054,7 +3064,11 @@ static void wstDisplayServerSendResponse( DisplayServerConnection *conn )
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
 
-   sentLen= wstSendMessageNonBlocking( conn->socketFd, &msg, len );
+   do
+   {
+      sentLen= sendmsg( conn->socketFd, &msg, MSG_NOSIGNAL );
+   }
+   while ( (sentLen < 0) && (errno == EINTR));
 
    if ( sentLen != len )
    {
