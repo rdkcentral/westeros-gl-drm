@@ -2997,6 +2997,11 @@ static void wstTermVideoServer( VideoServerCtx *server )
 
       avProgTerm();
 
+      if ( !serviceServer )
+      {
+         free( server );
+         return;
+      }
       wstStopServiceServerThread( serviceServer );
 
       pthread_mutex_lock( &serviceServer->mutex );
