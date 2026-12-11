@@ -659,20 +659,50 @@ INSTANTIATE_TEST_SUITE_P(DisplayAndVideo, RendererServiceKind, ::testing::Values
 
 class RendererConnectionKind : public RendererInitialization,
     public ::testing::WithParamInterface<bool> {};
-TEST_P(RendererConnectionKind, FailedThreadReturnsNullWithoutTakingDescriptorOwnership)
+TEST_P(RendererConnectionKind, ThreadCreationFailureIsHandled)
 {
     EXPECT_TRUE(RendererInitConnectionFailure(GetParam()));
     EXPECT_EQ(1u, calls().attrInits); EXPECT_EQ(1u, calls().attrDetaches);
     EXPECT_EQ(1u, calls().connectionThreads);
-    EXPECT_EQ(0u, calls().shutdowns); EXPECT_EQ(0u, RendererCalls()->closeCalls);
+    if (GetParam())
+    {
+        EXPECT_EQ(1u, calls().shutdowns);
+        EXPECT_EQ(1u, RendererCalls()->closeCalls);
+    }
+    else
+    {
+        EXPECT_EQ(0u, calls().shutdowns);
+        EXPECT_EQ(0u, RendererCalls()->closeCalls);
+    }
 }
 TEST_P(RendererConnectionKind, AttributeErrorsStillReachSafeThreadFailure)
 {
     config().attrInitResult = EINVAL; config().attrDetachResult = EINVAL;
     EXPECT_TRUE(RendererInitConnectionFailure(GetParam()));
-    EXPECT_EQ(1u, calls().attrInits); EXPECT_EQ(1u, calls().attrDetaches);
-    EXPECT_EQ(1u, calls().connectionThreads);
-    EXPECT_EQ(0u, RendererCalls()->closeCalls);
+    EXPECT_EQ(1u, calls().attrInits);
+    if (GetParam())
+    {
+        EXPECT_EQ(0u, calls().attrDetaches);
+        EXPECT_EQ(0u, calls().connectionThreads);
+        EXPECT_EQ(1u, calls().shutdowns);
+        EXPECT_EQ(1u, RendererCalls()->closeCalls);
+    }
+    else
+    {
+        EXPECT_EQ(1u, calls().attrDetaches);
+        EXPECT_EQ(1u, calls().connectionThreads);
+        EXPECT_EQ(0u, RendererCalls()->closeCalls);
+    }
+}
+TEST_F(RendererInitialization, VideoAttributeDetachFailureCleansUpBeforeThreadCreation)
+{
+    config().attrDetachResult = EINVAL;
+    EXPECT_TRUE(RendererInitConnectionFailure(true));
+    EXPECT_EQ(1u, calls().attrInits);
+    EXPECT_EQ(1u, calls().attrDetaches);
+    EXPECT_EQ(0u, calls().connectionThreads);
+    EXPECT_EQ(1u, calls().shutdowns);
+    EXPECT_EQ(1u, RendererCalls()->closeCalls);
 }
 TEST_P(RendererConnectionKind, DestroyIdleConnectionClosesSyntheticDescriptor)
 {

@@ -2896,8 +2896,9 @@ exit:
 static void wstStopServiceServerThread( WstServerCtx *server )
 {
    pthread_mutex_lock( &server->mutex );
-   if ( server->socketFd >= 0 )
+   if ( (server->socketFd >= 0) && !server->threadStopRequested )
    {
+      server->threadStopRequested= true;
       shutdown( server->socketFd, SHUT_RDWR );
    }
 
