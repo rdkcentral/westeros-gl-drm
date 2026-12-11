@@ -3885,10 +3885,10 @@ static void wstDestroyVideoFrameManager( VideoFrameManager *vfm )
       wstAVSyncTerm( vfm );
       #endif
 
+      pthread_mutex_lock( &vfm->mutex);
       if ( vfm->queue )
       {
          int i;
-         pthread_mutex_lock( &vfm->mutex);
          for( i= 0; i < vfm->queueSize; ++i )
          {
             if ( vfm->bufferIdCurrent != vfm->queue[i].bufferId )
@@ -3902,8 +3902,8 @@ static void wstDestroyVideoFrameManager( VideoFrameManager *vfm )
          vfm->queue= 0;
          vfm->bufferIdCurrent= -1;
          vfm->queueCapacity= 0;
-         pthread_mutex_unlock( &vfm->mutex);
       }
+      pthread_mutex_unlock( &vfm->mutex);
       #ifdef USE_GENERIC_AVSYNC
       if ( vfm->avscCtrl )
       {
@@ -3926,6 +3926,7 @@ static VideoFrameManager *wstCreateVideoFrameManager( VideoServerConnection *con
       int i;
 
       vfm->conn= conn;
+      pthread_mutex_init( &vfm->mutex, 0);
       vfm->queue= (VideoFrame*)calloc( VFM_QUEUE_CAPACITY, sizeof(VideoFrame) );
       if ( !vfm->queue )
       {
@@ -3934,7 +3935,6 @@ static VideoFrameManager *wstCreateVideoFrameManager( VideoServerConnection *con
          goto exit;
       }
 
-      pthread_mutex_init( &vfm->mutex, 0);
       vfm->queueCapacity= VFM_QUEUE_CAPACITY;
       vfm->queueSize= 0;
       vfm->bufferIdCurrent= -1;
