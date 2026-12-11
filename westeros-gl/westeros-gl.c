@@ -199,6 +199,10 @@ typedef struct _VideoServerCtx
 {
    WstServerCtx *server;
    VideoServerConnection* connections[MAX_VIDEO_CONNECTIONS];
+   /* Protected by server->server->mutex. Counts connections that detached
+      themselves from connections[] and are still being destroyed by their
+      own thread; teardown must wait for these to reach zero. */
+   int selfDestroyCount;
 } VideoServerCtx;
 
 #define MAX_DISPLAY_CONNECTIONS (4)
@@ -2570,17 +2574,24 @@ exit:
    {
       int i;
       bool owned= false;
-      pthread_mutex_lock( &conn->server->server->mutex );
+      VideoServerCtx *videoServer= conn->server;
+      WstServerCtx *serviceServer= videoServer->server;
+      pthread_mutex_lock( &serviceServer->mutex );
       for( i= 0; i < MAX_VIDEO_CONNECTIONS; ++i )
       {
-         if ( conn->server->connections[i] == conn )
+         if ( videoServer->connections[i] == conn )
          {
-            conn->server->connections[i]= 0;
-	    owned = true;
+            videoServer->connections[i]= 0;
+	     owned = true;
             break;
          }
       }
-      pthread_mutex_unlock( &conn->server->server->mutex );
+
+      if ( owned )
+      {
+         ++videoServer->selfDestroyCount;
+      }
+      pthread_mutex_unlock( &serviceServer->mutex );
 
       /* A destroyer that already detached this connection waits for
          threadStarted to clear, so the signal must be the last use of conn
@@ -2592,7 +2603,12 @@ exit:
 
       if ( owned )
       {
+	 /* conn is freed by the destroy call, so only the captured
+            pointers may be used afterwards. */
          wstDestroyVideoServerConnection( conn );
+	 pthread_mutex_lock( &serviceServer->mutex );
+        --videoServer->selfDestroyCount;
+        pthread_mutex_unlock( &serviceServer->mutex );
       }
    }
 
@@ -3025,6 +3041,21 @@ static void wstTermVideoServer( VideoServerCtx *server )
             pthread_mutex_lock( &gMutex );
          }
       }
+
+      /* Self-owned connections are no longer in the table, so wait for
+         their threads to finish destroying them before the service server
+         and GL context are released. */
+      pthread_mutex_lock( &serviceServer->mutex );
+      while ( server->selfDestroyCount > 0 )
+      {
+         pthread_mutex_unlock( &serviceServer->mutex );
+         pthread_mutex_unlock( &gMutex );
+         usleep( 1000 );
+         pthread_mutex_lock( &gMutex );
+         pthread_mutex_lock( &serviceServer->mutex );
+      }
+      pthread_mutex_unlock( &serviceServer->mutex );
+
       wstTermServiceServer( serviceServer );
       server->server= 0;
 
