@@ -150,6 +150,7 @@ typedef struct _WstOverlayPlane WstOverlayPlane;
 typedef struct _VideoServerConnection
 {
    pthread_mutex_t mutex;
+   pthread_cond_t threadExitCond;
    VideoServerCtx *server;
    WstOverlayPlane *videoPlane;
    int socketFd;
@@ -198,6 +199,10 @@ typedef struct _VideoServerCtx
 {
    WstServerCtx *server;
    VideoServerConnection* connections[MAX_VIDEO_CONNECTIONS];
+   /* Protected by server->server->mutex. Counts connections that detached
+      themselves from connections[] and are still being destroyed by their
+      own thread; teardown must wait for these to reach zero. */
+   int selfDestroyCount;
 } VideoServerCtx;
 
 #define MAX_DISPLAY_CONNECTIONS (4)
@@ -1925,7 +1930,45 @@ static void *wstVideoServerConnectionThread( void *arg )
 
       if ( len > 0 )
       {
+         bool fdsExpected= false;
+
          fd0= fd1= fd2= -1;
+
+         if ( len == 4 && (mbody[0] == 'V') && (mbody[1] == 'S') )
+         {
+            fdsExpected= (mbody[3] == 'F');
+            #ifdef USE_GENERIC_AVSYNC
+            fdsExpected= fdsExpected || ((mbody[3] == 'I') && g_useGenericAVSync);
+            #endif
+         }
+
+         if ( !fdsExpected )
+         {
+            for( cmsg= CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg= CMSG_NXTHDR(&msg, cmsg) )
+            {
+               if ( cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS )
+               {
+                  int *fds;
+                  int nfds;
+                  size_t cmsgDataLen;
+
+                  if ( cmsg->cmsg_len < CMSG_LEN(0) )
+                  {
+                     continue;
+                  }
+                  cmsgDataLen= cmsg->cmsg_len - CMSG_LEN(0);
+                  nfds= cmsgDataLen / sizeof(int);
+                  fds= (int*)CMSG_DATA(cmsg);
+                  for ( i= 0; i < nfds; ++i )
+                  {
+                     if ( fds[i] >= 0 )
+                     {
+                        close( fds[i] );
+                     }
+                  }
+               }
+            }
+         }
 
          if ( g_activeLevel >= 7 )
          {
@@ -1939,31 +1982,24 @@ static void *wstVideoServerConnectionThread( void *arg )
                int mlen, id;
                mlen= m[2];
                id= m[3];
-               switch( id )
+               if ( fdsExpected )
                {
-                  case 'F':
-                  #ifdef USE_GENERIC_AVSYNC
-                  case 'I':
-                  #endif
-                     cmsg= CMSG_FIRSTHDR(&msg);
-                     if ( cmsg &&
-                          cmsg->cmsg_level == SOL_SOCKET &&
-                          cmsg->cmsg_type == SCM_RIGHTS &&
-                          cmsg->cmsg_len >= CMSG_LEN(sizeof(int)) )
+               cmsg= CMSG_FIRSTHDR(&msg);
+               if ( cmsg &&
+                    cmsg->cmsg_level == SOL_SOCKET &&
+                    cmsg->cmsg_type == SCM_RIGHTS &&
+                    cmsg->cmsg_len >= CMSG_LEN(sizeof(int)) )
+               {
+                  fd0 = wstAdaptFd( ((int*)CMSG_DATA(cmsg))[0] );
+                  if ( cmsg->cmsg_len >= CMSG_LEN(2*sizeof(int)) )
                      {
-                        fd0 = wstAdaptFd( ((int*)CMSG_DATA(cmsg))[0] );
-                        if ( cmsg->cmsg_len >= CMSG_LEN(2*sizeof(int)) )
-                        {
-                           fd1 = wstAdaptFd( ((int*)CMSG_DATA(cmsg))[1] );
-                        }
-                        if ( cmsg->cmsg_len >= CMSG_LEN(3*sizeof(int)) )
-                        {
-                           fd2 = wstAdaptFd( ((int*)CMSG_DATA(cmsg))[2] );
-                        }
+                     fd1 = wstAdaptFd( ((int*)CMSG_DATA(cmsg))[1] );
                      }
-                     break;
-                  default:
-                     break;
+                  if ( cmsg->cmsg_len >= CMSG_LEN(3*sizeof(int)) )
+                  {
+                     fd2 = wstAdaptFd( ((int*)CMSG_DATA(cmsg))[2] );
+                  }
+               }
                }
 
                if ( mlen > sizeof(mbody) )
@@ -1998,6 +2034,28 @@ static void *wstVideoServerConnectionThread( void *arg )
                   if ( g_activeLevel >= 7 )
                   {
                      wstDumpMessage( mbody, len );
+                  }
+                  if ( !conn->videoPlane &&
+                       (id == 'F' || id == 'H' || id == 'S' || id == 'P' || id == 'I' ||
+                        id == 'A' || id == 'W' || id == 'R' || id == 'K' || id == 'E') )
+                  {
+                     ERROR("video message %c received before video plane initialization", id);
+                     if ( fd0 >= 0 )
+                     {
+                        close( fd0 );
+                        fd0= -1;
+                     }
+                     if ( fd1 >= 0 )
+                     {
+                        close( fd1 );
+                        fd1= -1;
+                     }
+                     if ( fd2 >= 0 )
+                     {
+                        close( fd2 );
+                        fd2= -1;
+                     }
+                     continue;
                   }
                   switch( id )
                   {
@@ -2513,23 +2571,45 @@ exit:
       }
    }
 
-   conn->threadStarted= false;
-
-   if ( !conn->threadStopRequested )
    {
       int i;
-      pthread_mutex_lock( &conn->server->server->mutex );
+      bool owned= false;
+      VideoServerCtx *videoServer= conn->server;
+      WstServerCtx *serviceServer= videoServer->server;
+      pthread_mutex_lock( &serviceServer->mutex );
       for( i= 0; i < MAX_VIDEO_CONNECTIONS; ++i )
       {
-         if ( conn->server->connections[i] == conn )
+         if ( videoServer->connections[i] == conn )
          {
-            conn->server->connections[i]= 0;
+            videoServer->connections[i]= 0;
+	     owned = true;
             break;
          }
       }
-      pthread_mutex_unlock( &conn->server->server->mutex );
 
-      wstDestroyVideoServerConnection( conn );
+      if ( owned )
+      {
+         ++videoServer->selfDestroyCount;
+      }
+      pthread_mutex_unlock( &serviceServer->mutex );
+
+      /* A destroyer that already detached this connection waits for
+         threadStarted to clear, so the signal must be the last use of conn
+         unless this thread owns it. */
+      pthread_mutex_lock( &conn->mutex );
+      conn->threadStarted= false;
+      pthread_cond_broadcast( &conn->threadExitCond );
+      pthread_mutex_unlock( &conn->mutex );
+
+      if ( owned )
+      {
+	 /* conn is freed by the destroy call, so only the captured
+            pointers may be used afterwards. */
+         wstDestroyVideoServerConnection( conn );
+	 pthread_mutex_lock( &serviceServer->mutex );
+        --videoServer->selfDestroyCount;
+        pthread_mutex_unlock( &serviceServer->mutex );
+      }
    }
 
    DEBUG("wstVideoServerConnectionThread: exit");
@@ -2540,52 +2620,55 @@ exit:
 static VideoServerConnection *wstCreateVideoServerConnection( VideoServerCtx *server, int fd )
 {
    VideoServerConnection *conn= 0;
-   int rc;
-   bool error= false;
 
    conn= (VideoServerConnection*)calloc( 1, sizeof(VideoServerConnection) );
    if ( conn )
    {
-      pthread_attr_t attr;
       pthread_mutex_init( &conn->mutex, 0 );
+      pthread_cond_init( &conn->threadExitCond, 0 );
       conn->socketFd= fd;
       conn->server= server;
       conn->videoResourceId= -1;
-
-      rc= pthread_attr_init( &attr );
-      if ( rc )
-      {
-         ERROR("unable to init pthread attr: errno %d", errno);
-      }
-
-      rc= pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED);
-      if ( rc )
-      {
-         ERROR("unable to set pthread attr detached: errno %d", errno);
-      }
-
-      rc= pthread_create( &conn->threadId, &attr, wstVideoServerConnectionThread, conn );
-      if ( rc )
-      {
-         ERROR("unable to start video connection thread: rc %d errno %d", rc, errno);
-         error= true;
-         goto exit;
-      }
    }
+   return conn;
+}
+
+static bool wstStartVideoServerConnection( VideoServerConnection *conn )
+{
+   pthread_attr_t attr;
+   int rc;
+   bool result= false;
+
+   rc= pthread_attr_init( &attr );
+   if ( rc )
+   {
+      ERROR("unable to init pthread attr: rc %d", rc);
+      goto exit;
+   }
+
+    rc= pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+   if ( rc )
+   {
+      ERROR("unable to set pthread attr detached: rc %d", rc);
+      pthread_attr_destroy( &attr );
+      goto exit;
+   }
+
+   /* Publish the active state before pthread_create so teardown cannot free
+      the connection before the worker has initialized itself. */
+   conn->threadStarted= true;
+   rc= pthread_create( &conn->threadId, &attr, wstVideoServerConnectionThread, conn );
+   pthread_attr_destroy( &attr );
+   if ( rc )
+   {
+      conn->threadStarted= false;
+      ERROR("unable to start video connection thread: rc %d", rc);
+      goto exit;
+   }
+   result= true;
 
 exit:
-
-   if ( error )
-   {
-      if ( conn )
-      {
-         pthread_mutex_destroy( &conn->mutex );
-         free( conn );
-         conn= 0;
-      }
-   }
-
-   return conn;
+   return result;
 }
 
 static void wstDestroyVideoServerConnection( VideoServerConnection *conn )
@@ -2625,19 +2708,19 @@ static void wstDestroyVideoServerConnection( VideoServerConnection *conn )
          conn->socketFd= -1;
       }
 
+      pthread_mutex_lock( &conn->mutex );
+
       if ( conn->threadStarted )
       {
-         int retryCount= 10;
          conn->threadStopRequested= true;
-         while( retryCount-- > 0 )
+         while ( conn->threadStarted )
          {
-            if ( !conn->threadStarted )
-            {
-               break;
-            }
-            usleep( 10000 );
+            pthread_cond_wait( &conn->threadExitCond, &conn->mutex );
          }
       }
+      pthread_mutex_unlock( &conn->mutex );
+
+      pthread_cond_destroy( &conn->threadExitCond );
 
       pthread_mutex_destroy( &conn->mutex );
 
@@ -2670,30 +2753,43 @@ static void *wstVideoServerThread( void *arg )
 
             DEBUG("video server received connection: fd %d", fd);
 
+            int i;
+            pthread_mutex_lock( &server->server->mutex );
+            for( i= 0; i < MAX_VIDEO_CONNECTIONS; ++i )
+            {
+               if ( server->connections[i] == 0 )
+               {
+                  break;
+               }
+            }
+
+            if ( i >= MAX_VIDEO_CONNECTIONS )
+            {
+               pthread_mutex_unlock( &server->server->mutex );
+               ERROR("too many video connections");
+               close( fd );
+               continue;
+            }
+
             conn= wstCreateVideoServerConnection( server, fd );
             if ( conn )
             {
-               int i;
                DEBUG("created video server connection %p for fd %d", conn, fd );
-               pthread_mutex_lock( &server->server->mutex );
-               for( i= 0; i < MAX_VIDEO_CONNECTIONS; ++i )
+               server->connections[i]= conn;
+               if ( !wstStartVideoServerConnection( conn ) )
                {
-                  if ( conn->server->connections[i] == 0 )
-                  {
-                     conn->server->connections[i]= conn;
-                     break;
-                  }
-               }
-               if ( i >= MAX_VIDEO_CONNECTIONS )
-               {
-                  ERROR("too many video connections");
+                  server->connections[i]= 0;
+                  pthread_mutex_unlock( &server->server->mutex );
                   wstDestroyVideoServerConnection( conn );
+                  continue;
                }
                pthread_mutex_unlock( &server->server->mutex );
             }
             else
             {
+               pthread_mutex_unlock( &server->server->mutex );
                ERROR("failed to create video server connection for fd %d", fd);
+               close( fd );
             }
          }
          else
@@ -2713,7 +2809,6 @@ exit:
 
    return 0;
 }
-
 static bool wstInitServiceServer( const char *name, WstServerCtx **newServer )
 {
    bool result= false;
@@ -2814,6 +2909,25 @@ exit:
    return result;
 }
 
+static void wstStopServiceServerThread( WstServerCtx *server )
+{
+   pthread_mutex_lock( &server->mutex );
+   if ( (server->socketFd >= 0) && !server->threadStopRequested )
+   {
+      server->threadStopRequested= true;
+      shutdown( server->socketFd, SHUT_RDWR );
+   }
+
+   if ( server->threadStarted )
+   {
+      server->threadStopRequested= true;
+      pthread_mutex_unlock( &server->mutex );
+      pthread_join( server->threadId, NULL );
+      pthread_mutex_lock( &server->mutex );
+   }
+   pthread_mutex_unlock( &server->mutex );
+}
+
 static void wstTermServiceServer( WstServerCtx *server )
 {
    if ( server )
@@ -2826,19 +2940,11 @@ static void wstTermServiceServer( WstServerCtx *server )
          pthread_mutex_unlock( &server->mutex );
          return;
       }
+      pthread_mutex_unlock( &server->mutex );
 
-      if ( server->socketFd >= 0 )
-      {
-         shutdown( server->socketFd, SHUT_RDWR );
-      }
+      wstStopServiceServerThread( server );
 
-      if ( server->threadStarted )
-      {
-         server->threadStopRequested= true;
-         pthread_mutex_unlock( &server->mutex );
-         pthread_join( server->threadId, NULL );
-         pthread_mutex_lock( &server->mutex );
-      }
+      pthread_mutex_lock( &server->mutex );
 
       if ( server->socketFd >= 0 )
       {
@@ -2903,23 +3009,56 @@ static void wstTermVideoServer( VideoServerCtx *server )
    if ( server )
    {
       int i;
+      VideoServerConnection *conns[MAX_VIDEO_CONNECTIONS];
+      WstServerCtx *serviceServer= server->server;
 
       avProgTerm();
 
-      wstTermServiceServer( server->server );
-      server->server= 0;
+      if ( !serviceServer )
+      {
+         free( server );
+         return;
+      }
+      wstStopServiceServerThread( serviceServer );
+
+      pthread_mutex_lock( &serviceServer->mutex );
 
       for( i= 0; i < MAX_VIDEO_CONNECTIONS; ++i )
       {
-         VideoServerConnection *conn= server->connections[i];
-         if ( conn )
+	 conns[i]= server->connections[i];
+         server->connections[i]= 0;
+      }
+      pthread_mutex_unlock( &serviceServer->mutex );
+
+      /* Connection threads reach serviceServer through server->server, so it
+         must stay valid until every detached connection has been destroyed. */
+      for( i= 0; i < MAX_VIDEO_CONNECTIONS; ++i )
+      {
+         if ( conns[i] )
          {
             pthread_mutex_unlock( &gMutex );
-            wstDestroyVideoServerConnection( conn );
+	    wstDestroyVideoServerConnection( conns[i] );
             pthread_mutex_lock( &gMutex );
-            server->connections[i]= 0;
          }
       }
+
+      /* Self-owned connections are no longer in the table, so wait for
+         their threads to finish destroying them before the service server
+         and GL context are released. */
+      pthread_mutex_lock( &serviceServer->mutex );
+      while ( server->selfDestroyCount > 0 )
+      {
+         pthread_mutex_unlock( &serviceServer->mutex );
+         pthread_mutex_unlock( &gMutex );
+         usleep( 1000 );
+         pthread_mutex_lock( &gMutex );
+         pthread_mutex_lock( &serviceServer->mutex );
+      }
+      pthread_mutex_unlock( &serviceServer->mutex );
+
+      wstTermServiceServer( serviceServer );
+      server->server= 0;
+
       free( server );
    }
 }
@@ -2945,9 +3084,19 @@ static void wstDisplayServerSendResponse( DisplayServerConnection *conn )
    len= 0;
    mbody[len++]= 'D';
    mbody[len++]= 'S';
+   /*
    mbody[len++]= conn->responseLen+1;
    strncpy( &mbody[len], conn->response, conn->responseLen+1 );
    len += (conn->responseLen+1);
+   */
+   /* Keep the length byte and the NUL terminator within mbody[256+3]. */
+   {
+      int textLen= (conn->responseLen > 254) ? 254 : conn->responseLen;
+      mbody[len++]= textLen+1;
+      memcpy( &mbody[len], conn->response, textLen );
+      mbody[len+textLen]= '\0';
+      len += (textLen+1);
+   }
 
    iov[0].iov_base= (char*)mbody;
    iov[0].iov_len= len;
@@ -3126,7 +3275,8 @@ static void wstDisplayServerProcessMessage( DisplayServerConnection *conn, int m
                               gCtx->dirty= true;
                               gCtx->forceDirty= true;
                            }
-                           sprintf( conn->response, "%d: %s %s", (result ? 0 : -1), "set mode", tok );
+                           //sprintf( conn->response, "%d: %s %s", (result ? 0 : -1), "set mode", tok );
+			   snprintf( conn->response, sizeof(conn->response), "%d: %s %s", (result ? 0 : -1), "set mode", tok );
                         }
                         else
                         {
@@ -3766,10 +3916,10 @@ static void wstDestroyVideoFrameManager( VideoFrameManager *vfm )
       wstAVSyncTerm( vfm );
       #endif
 
+      pthread_mutex_lock( &vfm->mutex);
       if ( vfm->queue )
       {
          int i;
-         pthread_mutex_lock( &vfm->mutex);
          for( i= 0; i < vfm->queueSize; ++i )
          {
             if ( vfm->bufferIdCurrent != vfm->queue[i].bufferId )
@@ -3783,8 +3933,8 @@ static void wstDestroyVideoFrameManager( VideoFrameManager *vfm )
          vfm->queue= 0;
          vfm->bufferIdCurrent= -1;
          vfm->queueCapacity= 0;
-         pthread_mutex_unlock( &vfm->mutex);
       }
+      pthread_mutex_unlock( &vfm->mutex);
       #ifdef USE_GENERIC_AVSYNC
       if ( vfm->avscCtrl )
       {
@@ -3807,6 +3957,7 @@ static VideoFrameManager *wstCreateVideoFrameManager( VideoServerConnection *con
       int i;
 
       vfm->conn= conn;
+      pthread_mutex_init( &vfm->mutex, 0);
       vfm->queue= (VideoFrame*)calloc( VFM_QUEUE_CAPACITY, sizeof(VideoFrame) );
       if ( !vfm->queue )
       {
@@ -3815,7 +3966,6 @@ static VideoFrameManager *wstCreateVideoFrameManager( VideoServerConnection *con
          goto exit;
       }
 
-      pthread_mutex_init( &vfm->mutex, 0);
       vfm->queueCapacity= VFM_QUEUE_CAPACITY;
       vfm->queueSize= 0;
       vfm->bufferIdCurrent= -1;

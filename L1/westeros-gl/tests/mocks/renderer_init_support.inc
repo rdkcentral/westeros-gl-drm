@@ -452,7 +452,26 @@ bool RendererInitServiceRefcount(void)
 }
 bool RendererInitConnectionFailure(bool video)
 {
-    if (video) return wstCreateVideoServerConnection(NULL, RI_SOCKET_FD) == NULL;
+    if (video)
+    {
+        VideoServerConnection *conn;
+        bool failed;
+
+        assert(!gCtx);
+        conn = wstCreateVideoServerConnection(NULL, RI_SOCKET_FD);
+        if (!conn) return false;
+
+        if (!RendererCreateContext(640, 480)) abort();
+        gCtx->drmFd = -1;
+        if (pthread_mutex_init(&gCtx->offloadMsgQ.mutex, NULL) != 0) abort();
+        if (sem_init(&gCtx->offloadMsgQ.sem, 0, 0) != 0) abort();
+        ri_offload_initialized = true;
+
+        failed = !wstStartVideoServerConnection(conn);
+        if (failed) wstDestroyVideoServerConnection(conn);
+        RendererInitDestroyContext();
+        return failed;
+    }
     return wstCreateDisplayServerConnection(NULL, RI_SOCKET_FD) == NULL;
 }
 void RendererInitDestroyConnection(bool video, bool descriptor)
