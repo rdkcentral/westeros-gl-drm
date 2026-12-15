@@ -37,6 +37,7 @@
 #include <linux/netlink.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdarg.h>
 
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
@@ -561,6 +562,59 @@ static bool g_emitFPS= false;
 static PREALGLFLUSH gRealGLFlush= 0;
 static PREALGLFINISH gRealGLFinish= 0;
 static bool g_useRefreshLock= false;
+#endif
+
+/* Debug-only: append custom refresh-lock debug logs to a file */
+#define WSTDEBUG_FILE "/tmp/wstdebug.txt"
+static pthread_mutex_t wstDebugMutex= PTHREAD_MUTEX_INITIALIZER;
+static bool wstDebugOpenErrorReported= false;
+static void wstDebugLog( const char *fmt, ... )
+{
+   int savedErrno= errno;
+   FILE *fp;
+   pthread_mutex_lock( &wstDebugMutex );
+   fp= fopen( WSTDEBUG_FILE, "a" );
+   if ( fp )
+   {
+      struct timespec ts;
+      va_list ap;
+      if ( clock_gettime( CLOCK_MONOTONIC, &ts ) == 0 )
+      {
+         fprintf( fp, "%ld.%06ld [%lx] ", (long)ts.tv_sec, ts.tv_nsec/1000, (unsigned long)pthread_self() );
+      }
+      else
+      {
+         fprintf( fp, "time-unavailable [%lx] ", (unsigned long)pthread_self() );
+      }
+      va_start( ap, fmt );
+      vfprintf( fp, fmt, ap );
+      va_end( ap );
+      fputc( '\n', fp );
+      fclose( fp );
+   }
+   else if ( !wstDebugOpenErrorReported )
+   {
+      wstDebugOpenErrorReported= true;
+      ERROR("wstDebugLog: unable to open %s errno %d", WSTDEBUG_FILE, errno);
+   }
+   pthread_mutex_unlock( &wstDebugMutex );
+   errno= savedErrno;
+}
+#define WSTDBG(...) wstDebugLog( __VA_ARGS__ )
+
+#ifdef USE_REFRESH_LOCK
+static long long wstDebugTimeUs( void )
+{
+   struct timespec ts;
+   int savedErrno= errno;
+   int rc= clock_gettime( CLOCK_MONOTONIC, &ts );
+   errno= savedErrno;
+   if ( rc != 0 )
+   {
+      return -1LL;
+   }
+   return (long long)ts.tv_sec*1000000LL + ts.tv_nsec/1000LL;
+}
 #endif
 #ifdef USE_GENERIC_AVSYNC
 static bool g_useGenericAVSync= false;
@@ -5933,6 +5987,7 @@ static void wstReleasePreviousBuffers( WstGLCtx *ctx )
       if ( nw->prevBo )
       {
          struct gbm_surface* gs= (struct gbm_surface*)nw->nativeWindow;
+         WSTDBG("releasePrev: nw %p prevBo %p prevFbId %u (cur bo %p fbId %u)", nw, nw->prevBo, nw->prevFbId, nw->bo, nw->fbId);
          wstUpdateResources( WSTRES_FB_GRAPHICS, false, nw->prevFbId, __LINE__);
          drmModeRmFB( ctx->drmFd, nw->prevFbId );
          wstUpdateResources( WSTRES_BO_GRAPHICS, false, (long long)nw->prevBo, __LINE__);
@@ -5965,6 +6020,12 @@ static void wstWindowsRefreshSignal( WstGLCtx *ctx )
    nw= ctx->nwFirst;
    while( nw )
    {
+      if ( nw->dirty || nw->swapInProgress )
+      {
+         WSTDBG("refreshSignal: nw %p seq %llu dirty %d swapInProgress %d users %u closing %d",
+                nw, (unsigned long long)nw->refreshSequence, nw->dirty, nw->swapInProgress,
+                nw->refreshUsers, nw->refreshClosing);
+      }
       ++nw->refreshSequence;
       pthread_cond_broadcast( &nw->condRefresh );
       nw= nw->next;
@@ -5979,6 +6040,13 @@ static void *wstRefreshThread( void *arg )
    long long delay;
    long long refreshInterval= 0LL;
    long long vblankTime= 0LL;
+   #ifdef USE_REFRESH_LOCK
+   uint32_t previousVblankSequence= 0;
+   long long previousVblankTimestampUs= 0LL;
+   bool havePreviousVblank= false;
+   bool previousVblankWaitEnabled= false;
+   bool vblankWaitStateLogged= false;
+   #endif
    #ifdef USE_EXTERNAL_STATS
    long long lastVblankTime= 0LL;
    #endif
@@ -6060,18 +6128,84 @@ static void *wstRefreshThread( void *arg )
          sem_post(&ctx->offloadMsgQ.sem);
       }
 
+      #ifdef USE_REFRESH_LOCK
+      {
+         bool vblankWaitEnabled= ctx->modeSet && ctx->useVBlank && ctx->outputEnable;
+         if ( g_useRefreshLock &&
+              (!vblankWaitStateLogged || vblankWaitEnabled != previousVblankWaitEnabled) )
+         {
+            WSTDBG("vblank: wait %s modeSet %d useVBlank %d outputEnable %d refreshHz %d",
+                   vblankWaitEnabled ? "enabled" : "disabled", ctx->modeSet,
+                   ctx->useVBlank, ctx->outputEnable,
+                   ctx->modeInfo ? ctx->modeInfo->vrefresh : 0);
+            previousVblankWaitEnabled= vblankWaitEnabled;
+            vblankWaitStateLogged= true;
+         }
+         if ( g_useRefreshLock && !vblankWaitEnabled )
+         {
+            havePreviousVblank= false;
+         }
+      }
+      #endif
+
       if ( ctx->modeSet && ctx->useVBlank && ctx->outputEnable )
       {
          int rc;
+         #ifdef USE_REFRESH_LOCK
+         long long waitStartUs= 0LL;
+         long long waitDurationUs= -1LL;
+         if ( g_useRefreshLock )
+         {
+            waitStartUs= wstDebugTimeUs();
+         }
+         #endif
 
          FRAME("done procees blank time %lld wait new blank", vblankTime);
          rc= drmWaitVBlank( ctx->drmFd, &vbl );
+         #ifdef USE_REFRESH_LOCK
+         if ( g_useRefreshLock && waitStartUs >= 0LL )
+         {
+            long long waitEndUs= wstDebugTimeUs();
+            if ( waitEndUs >= 0LL )
+            {
+               waitDurationUs= waitEndUs - waitStartUs;
+            }
+         }
+         #endif
          if ( !rc )
          {
             vblankTime= vbl.reply.tval_sec*1000000LL + vbl.reply.tval_usec;
+            #ifdef USE_REFRESH_LOCK
+            if ( g_useRefreshLock )
+            {
+               long long vblankTimestampUs= vbl.reply.tval_sec*1000000LL + vbl.reply.tval_usec;
+               uint32_t sequenceDelta= havePreviousVblank ?
+                                       vbl.reply.sequence - previousVblankSequence : 0;
+               uint32_t missedVblanks= havePreviousVblank && sequenceDelta > 0 ?
+                                       sequenceDelta - 1 : 0;
+               long long timestampDeltaUs= havePreviousVblank ?
+                                           vblankTimestampUs - previousVblankTimestampUs : 0LL;
+               long long jitterUs= havePreviousVblank ?
+                                  timestampDeltaUs - refreshInterval : 0LL;
+               WSTDBG("vblank: seq %u delta %u missed %u timestampUs %lld intervalUs %lld expectedUs %lld jitterUs %lld waitUs %lld",
+                      vbl.reply.sequence, sequenceDelta, missedVblanks,
+                      vblankTimestampUs, timestampDeltaUs, refreshInterval, jitterUs,
+                      waitDurationUs);
+               previousVblankSequence= vbl.reply.sequence;
+               previousVblankTimestampUs= vblankTimestampUs;
+               havePreviousVblank= true;
+            }
+            #endif
          }
          else
          {
+            #ifdef USE_REFRESH_LOCK
+            if ( g_useRefreshLock )
+            {
+               WSTDBG("vblank: drmWaitVBlank failed rc %d errno %d waitUs %lld",
+                      rc, errno, waitDurationUs);
+            }
+            #endif
             TRACE3("drmWaitVBlank failed: rc %d errno %d", rc, errno);
             if ( errno == 16 )
             {
@@ -6564,6 +6698,7 @@ static void wstSwapDRMBuffersAtomic( WstGLCtx *ctx )
             if ( gs )
             {
                bo= gbm_surface_lock_front_buffer(gs);
+               WSTDBG("swapAtomic: nw %p lock_front -> bo %p (nw->bo %p fbId %u)", nw, bo, nw->bo, nw->fbId);
                if ( bo )
                {
                   uint32_t fbId;
@@ -6621,6 +6756,7 @@ static void wstSwapDRMBuffersAtomic( WstGLCtx *ctx )
                      if ( rc )
                      {
                         ERROR("wstSwapDRMBuffersAtomic: drmModeAddFB rc %d errno %d", rc, errno);
+                        WSTDBG("swapAtomic: nw %p AddFB FAILED rc %d errno %d bo %p dirty %d", nw, rc, errno, bo, nw->dirty);
                         gbm_surface_release_buffer(gs, bo);
                      }
                   }
@@ -7051,13 +7187,17 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
                uint32_t fbId;
 
                errno= 0;
+               WSTDBG("swapLegacy: nw %p lock_front gs %p fbId %u prevFbId %u bo %p prevBo %p",
+                      nw, gs, nw->fbId, nw->prevFbId, nw->bo, nw->prevBo);
                bo= gbm_surface_lock_front_buffer(gs);
                if ( !bo )
                {
                   ERROR("wstSwapDRMBuffers: gbm_surface_lock_front_buffer failed: surface %p errno %d", gs, errno);
+                  WSTDBG("swapLegacy: nw %p lock_front FAILED errno %d, dirty cleared", nw, errno);
                   nw->dirty = false;
                   goto exit;
                }
+               WSTDBG("swapLegacy: nw %p locked bo %p (nw->bo %p)", nw, bo, nw->bo);
 
                wstUpdateResources( WSTRES_BO_GRAPHICS, true, (long long)bo, __LINE__);
 
@@ -7087,10 +7227,12 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
 
                    wstUpdateResources( WSTRES_BO_GRAPHICS, false, (long long)bo, __LINE__);
                    gbm_surface_release_buffer( gs, bo );
+                   WSTDBG("swapLegacy: nw %p AddFB FAILED rc %d errno %d bo %p released, dirty cleared", nw, rc, err, bo);
                    nw->dirty = false;
                    goto exit;
                 }
 
+                WSTDBG("swapLegacy: nw %p AddFB ok fbId %u bo %p", nw, fbId, bo);
                 nw->prevBo= nw->bo;
                 nw->prevFbId= nw->fbId;
                 nw->fbId= fbId;
@@ -7373,6 +7515,7 @@ done:
       {
          if ( wstWindowReadyForRefresh( nw ) )
          {
+            WSTDBG("swap done: nw %p dirty cleared fbId %u bo %p prevBo %p", nw, nw->fbId, nw->bo, nw->prevBo);
             nw->dirty= false;
             TRACE3("nw %p dirty, set dirty false", nw);
          }
@@ -7714,12 +7857,19 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
          {
             refreshSequence= nwIter->refreshSequence;
             ++nwIter->refreshUsers;
+            WSTDBG("eglSwap: enter nw %p seq %llu dirty %d swapInProgress %d users %u",
+                   nwIter, (unsigned long long)refreshSequence, nwIter->dirty,
+                   nwIter->swapInProgress, nwIter->refreshUsers);
             while ( !nwIter->refreshClosing &&
                     ( refreshSequence == nwIter->refreshSequence ||
                       nwIter->swapInProgress || nwIter->dirty ) )
             {
                pthread_cond_wait( &nwIter->condRefresh, &gMutex );
             }
+            WSTDBG("eglSwap: wait done nw %p seq %llu->%llu dirty %d swapInProgress %d closing %d",
+                   nwIter, (unsigned long long)refreshSequence,
+                   (unsigned long long)nwIter->refreshSequence, nwIter->dirty,
+                   nwIter->swapInProgress, nwIter->refreshClosing);
 
             if ( !nwIter->refreshClosing )
             {
@@ -7730,7 +7880,9 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
                if ( gRealGLFlush ) gRealGLFlush();
                if ( gRealGLFinish ) gRealGLFinish();
 
+               WSTDBG("eglSwap: calling real swap nw %p", nwIter);
                result= gRealEGLSwapBuffers( dpy, surface );
+               WSTDBG("eglSwap: real swap returned %d nw %p", (int)result, nwIter);
 
                pthread_mutex_lock( &gMutex );
 
@@ -7744,12 +7896,14 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
                   TRACE3("mark nw %p dirty", nwIter);
                   gCtx->dirty= true;
                   nwIter->dirty= true;
+                  WSTDBG("eglSwap: marked nw %p dirty", nwIter);
                }
                nwIter->swapInProgress= false;
             }
             else
             {
                ERROR("eglSwapBuffers: native window is closing while waiting for refresh");
+               WSTDBG("eglSwap: nw %p closing, swap skipped", nwIter);
             }
             --nwIter->refreshUsers;
             pthread_cond_broadcast( &nwIter->condRefresh );
@@ -8508,6 +8662,7 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
                   {
                      pthread_cond_wait( &nwIter->condRefresh, &gMutex );
                   }
+                  WSTDBG("destroyWindow: nw %p refresh users drained", nwIter);
 
                   // The gMutex may have been unlocked waiting for the refresh to finish,
                   // which meant the ctx->nwFirst list could have been modified.  So we
