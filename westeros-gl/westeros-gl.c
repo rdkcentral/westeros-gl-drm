@@ -602,7 +602,6 @@ static void wstDebugLog( const char *fmt, ... )
 }
 #define WSTDBG(...) wstDebugLog( __VA_ARGS__ )
 
-#ifdef USE_REFRESH_LOCK
 static long long wstDebugTimeUs( void )
 {
    struct timespec ts;
@@ -615,7 +614,15 @@ static long long wstDebugTimeUs( void )
    }
    return (long long)ts.tv_sec*1000000LL + ts.tv_nsec/1000LL;
 }
-#endif
+
+/* Debug-only frame accounting; updated while holding gMutex. Each successful
+   eglSwapBuffers must produce exactly one present (swaps == presents, or
+   presents == swaps-1 while a frame is pending). */
+static unsigned long long gDbgSwapOk= 0;
+static unsigned long long gDbgSwapFail= 0;
+static unsigned long long gDbgPresent= 0;
+static long long gDbgDirtyStampUs= 0LL;
+static long long gDbgLastSwapReturnUs= 0LL;
 #ifdef USE_GENERIC_AVSYNC
 static bool g_useGenericAVSync= false;
 #endif
@@ -5436,8 +5443,10 @@ static void wstTermCtx( WstGLCtx *ctx )
    {
       #ifdef USE_REFRESH_LOCK
       NativeWindowItem *nw;
+      long long dbgTermStartUs= wstDebugTimeUs();
       for ( nw= ctx->nwFirst; nw; nw= nw->next )
       {
+         WSTDBG("termCtx: closing nw %p users %u dirty %d swapInProgress %d", nw, nw->refreshUsers, nw->dirty, nw->swapInProgress);
          nw->refreshClosing= true;
          pthread_cond_broadcast( &nw->condRefresh );
       }
@@ -5448,6 +5457,7 @@ static void wstTermCtx( WstGLCtx *ctx )
             pthread_cond_wait( &nw->condRefresh, &gMutex );
          }
       }
+      WSTDBG("termCtx: refresh users drained waitUs %lld", wstDebugTimeUs() - dbgTermStartUs);
       #endif
 
       if ( gVideoServer )
@@ -5917,6 +5927,13 @@ static bool wstCheckPlanes( WstGLCtx *ctx, long long vblankTime, long long vblan
       {
          dirty= true;
       }
+      #ifdef USE_REFRESH_LOCK
+      else if ( nw->dirty && nw->swapInProgress )
+      {
+         /* Not expected: eglSwapBuffers only starts a swap once dirty is clear */
+         WSTDBG("checkPlanes: INVARIANT nw %p dirty and swapInProgress both set", nw);
+      }
+      #endif
       nw= nw->next;
    }
 
@@ -5992,6 +6009,11 @@ static void wstReleasePreviousBuffers( WstGLCtx *ctx )
          drmModeRmFB( ctx->drmFd, nw->prevFbId );
          wstUpdateResources( WSTRES_BO_GRAPHICS, false, (long long)nw->prevBo, __LINE__);
          gbm_surface_release_buffer(gs, nw->prevBo);
+         pthread_mutex_lock( &resMutex );
+         WSTDBG("releasePrev: done, outstanding graphics bo %d fb %d",
+                gResources ? gResources->boGraphicsCount : -1,
+                gResources ? gResources->fbGraphicsCount : -1);
+         pthread_mutex_unlock( &resMutex );
       }
       nw->prevBo= 0;
       nw->prevFbId= 0;
@@ -6084,7 +6106,11 @@ static void *wstRefreshThread( void *arg )
 		 }
 		 lastVblankTime = vblankTime;
 		 #endif
+         long long dbgCycleStartUs= wstDebugTimeUs();
+         long long dbgLockedUs, dbgSwapStartUs= 0LL, dbgSwapEndUs= 0LL, dbgEndUs;
+         bool dbgSwapped= false;
          pthread_mutex_lock( &gMutex );
+         dbgLockedUs= wstDebugTimeUs();
          #ifdef USE_EXTERNAL_STATS
          XSTAT_VSYNC_MARKER_2();
 		 #endif
@@ -6099,7 +6125,10 @@ static void *wstRefreshThread( void *arg )
          if ( wstCheckPlanes( ctx, vblankTime, refreshInterval ) )
          {
             TRACE3("refresh thread calling wstSwapDRMBuffers");
+            dbgSwapStartUs= wstDebugTimeUs();
             wstSwapDRMBuffers( ctx );
+            dbgSwapEndUs= wstDebugTimeUs();
+            dbgSwapped= true;
             delay= 3LL*refreshInterval/4LL;
          }
          #ifdef USE_EXTERNAL_STATS
@@ -6114,7 +6143,17 @@ static void *wstRefreshThread( void *arg )
          #ifdef USE_EXTERNAL_STATS
          XSTAT_SAVE_METRICS();
          #endif
+         dbgEndUs= wstDebugTimeUs();
          pthread_mutex_unlock( &gMutex );
+         /* If the whole cycle exceeds the refresh interval the next vblank is missed */
+         if ( dbgSwapped || ((dbgEndUs - dbgCycleStartUs) > (refreshInterval/2)) )
+         {
+            WSTDBG("cycle: lockWaitUs %lld swapUs %lld totalUs %lld intervalUs %lld swapped %d%s",
+                   dbgLockedUs - dbgCycleStartUs,
+                   dbgSwapped ? (dbgSwapEndUs - dbgSwapStartUs) : 0LL,
+                   dbgEndUs - dbgCycleStartUs, refreshInterval, dbgSwapped,
+                   ((dbgEndUs - dbgCycleStartUs) > refreshInterval) ? " OVERRUN" : "");
+         }
       }
 
       if (
@@ -6547,6 +6586,10 @@ static void wstSwapWaitFence( WstGLCtx *ctx )
       int rc;
       struct pollfd pfd;
 
+      long long dbgWaitStartUs= wstDebugTimeUs();
+      int dbgFenceFd= ctx->nativeOutputFenceFd;
+      int dbgPollRc= 1;
+
       TRACE3("waiting on out fence fd %d", ctx->nativeOutputFenceFd);
       pfd.fd= ctx->nativeOutputFenceFd;
       pfd.events= POLLIN;
@@ -6561,11 +6604,14 @@ static void wstSwapWaitFence( WstGLCtx *ctx )
          }
          else if ( rc <= 0 )
          {
+            dbgPollRc= rc;
             if ( rc == 0 ) errno= ETIME;
             ERROR("wstSwapWaitFence: wait out fence failed: fd %d errno %d", ctx->nativeOutputFenceFd, errno);
          }
          break;
       }
+      WSTDBG("fence: waited fd %d waitUs %lld pollRc %d%s", dbgFenceFd,
+             wstDebugTimeUs() - dbgWaitStartUs, dbgPollRc, (dbgPollRc <= 0) ? " TIMEOUT/ERROR" : "");
       close( ctx->nativeOutputFenceFd );
       ctx->nativeOutputFenceFd= -1;
    }
@@ -6739,6 +6785,7 @@ static void wstSwapDRMBuffersAtomic( WstGLCtx *ctx )
                      if ( rc )
                      {
                         ERROR("wstSwapDRMBuffersAtomic: drmModeAddFB2WithModifiers rc %d errno %d", rc, errno);
+                        WSTDBG("swapAtomic: nw %p AddFB2 FAILED rc %d errno %d bo %p", nw, rc, errno, bo);
                         gbm_surface_release_buffer(gs, bo);
                      }
                   }
@@ -6767,7 +6814,15 @@ static void wstSwapDRMBuffersAtomic( WstGLCtx *ctx )
                      nw->fbId= fbId;
                      wstUpdateResources( WSTRES_FB_GRAPHICS, true, nw->fbId, __LINE__);
                      nw->bo= bo;
+                     ++gDbgPresent;
+                     WSTDBG("swapAtomic: nw %p new fb %u bo %p prevFb %u prevBo %p present#%llu swaps ok/fail %llu/%llu dirtyToPresentUs %lld",
+                            nw, nw->fbId, nw->bo, nw->prevFbId, nw->prevBo, gDbgPresent,
+                            gDbgSwapOk, gDbgSwapFail, wstDebugTimeUs() - gDbgDirtyStampUs);
                   }
+               }
+               else
+               {
+                  WSTDBG("swapAtomic: nw %p lock_front returned NULL errno %d, reusing stale fbId %u", nw, errno, nw->fbId);
                }
             }
             if ( nw->fbId )
@@ -7079,7 +7134,13 @@ static void wstSwapDRMBuffersAtomic( WstGLCtx *ctx )
    }
    pthread_mutex_unlock( &ctx->mutex );
 
-   rc= drmModeAtomicCommit( ctx->drmFd, req, flags, 0 );
+   {
+      long long dbgCommitStartUs= wstDebugTimeUs();
+      rc= drmModeAtomicCommit( ctx->drmFd, req, flags, 0 );
+      WSTDBG("swapAtomic: commit rc %d errno %d flags 0x%x modeset %d commitUs %lld",
+             rc, rc ? errno : 0, flags, (flags & DRM_MODE_ATOMIC_ALLOW_MODESET) ? 1 : 0,
+             wstDebugTimeUs() - dbgCommitStartUs);
+   }
    if ( rc )
    {
       ERROR("drmModeAtomicCommit failed: rc %d errno %d", rc, errno );
@@ -7232,7 +7293,8 @@ static void wstSwapDRMBuffers( WstGLCtx *ctx )
                    goto exit;
                 }
 
-                WSTDBG("swapLegacy: nw %p AddFB ok fbId %u bo %p", nw, fbId, bo);
+                WSTDBG("swapLegacy: nw %p AddFB ok fbId %u bo %p present#%llu swaps ok/fail %llu/%llu dirtyToPresentUs %lld",
+                       nw, fbId, bo, ++gDbgPresent, gDbgSwapOk, gDbgSwapFail, wstDebugTimeUs() - gDbgDirtyStampUs);
                 nw->prevBo= nw->bo;
                 nw->prevFbId= nw->fbId;
                 nw->fbId= fbId;
@@ -7839,6 +7901,8 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
       if ( g_useRefreshLock )
       {
          uint64_t refreshSequence;
+         long long dbgEnterUs= wstDebugTimeUs();
+         long long dbgWaitDoneUs= 0LL, dbgSwapStartUs= 0LL, dbgSwapEndUs= 0LL;
          nwIter= 0;
          pthread_mutex_lock( &gMutex );
          if ( gCtx && gCtx->isMaster )
@@ -7857,19 +7921,24 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
          {
             refreshSequence= nwIter->refreshSequence;
             ++nwIter->refreshUsers;
-            WSTDBG("eglSwap: enter nw %p seq %llu dirty %d swapInProgress %d users %u",
+            WSTDBG("eglSwap: enter nw %p seq %llu dirty %d swapInProgress %d users %u lockWaitUs %lld appIntervalUs %lld",
                    nwIter, (unsigned long long)refreshSequence, nwIter->dirty,
-                   nwIter->swapInProgress, nwIter->refreshUsers);
+                   nwIter->swapInProgress, nwIter->refreshUsers,
+                   wstDebugTimeUs() - dbgEnterUs,
+                   gDbgLastSwapReturnUs ? (dbgEnterUs - gDbgLastSwapReturnUs) : 0LL);
             while ( !nwIter->refreshClosing &&
                     ( refreshSequence == nwIter->refreshSequence ||
                       nwIter->swapInProgress || nwIter->dirty ) )
             {
                pthread_cond_wait( &nwIter->condRefresh, &gMutex );
             }
-            WSTDBG("eglSwap: wait done nw %p seq %llu->%llu dirty %d swapInProgress %d closing %d",
+            dbgWaitDoneUs= wstDebugTimeUs();
+            WSTDBG("eglSwap: wait done nw %p seq %llu->%llu dirty %d swapInProgress %d closing %d refreshWaitUs %lld%s",
                    nwIter, (unsigned long long)refreshSequence,
                    (unsigned long long)nwIter->refreshSequence, nwIter->dirty,
-                   nwIter->swapInProgress, nwIter->refreshClosing);
+                   nwIter->swapInProgress, nwIter->refreshClosing,
+                   dbgWaitDoneUs - dbgEnterUs,
+                   ((dbgWaitDoneUs - dbgEnterUs) > 100000LL) ? " SLOW" : "");
 
             if ( !nwIter->refreshClosing )
             {
@@ -7881,13 +7950,18 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
                if ( gRealGLFinish ) gRealGLFinish();
 
                WSTDBG("eglSwap: calling real swap nw %p", nwIter);
+               dbgSwapStartUs= wstDebugTimeUs();
                result= gRealEGLSwapBuffers( dpy, surface );
-               WSTDBG("eglSwap: real swap returned %d nw %p", (int)result, nwIter);
+               dbgSwapEndUs= wstDebugTimeUs();
+               WSTDBG("eglSwap: real swap returned %d nw %p flushFinishUs %lld realSwapUs %lld%s", (int)result, nwIter,
+                      dbgSwapStartUs - dbgWaitDoneUs, dbgSwapEndUs - dbgSwapStartUs,
+                      ((dbgSwapEndUs - dbgSwapStartUs) > 100000LL) ? " SLOW" : "");
 
                pthread_mutex_lock( &gMutex );
 
                if ( result != EGL_TRUE )
                {
+                  ++gDbgSwapFail;
                   ERROR("eglSwapBuffers: nw %p failed; EGL error available to caller",
                         nwIter);
                }
@@ -7896,9 +7970,16 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
                   TRACE3("mark nw %p dirty", nwIter);
                   gCtx->dirty= true;
                   nwIter->dirty= true;
-                  WSTDBG("eglSwap: marked nw %p dirty", nwIter);
+                  ++gDbgSwapOk;
+                  gDbgDirtyStampUs= wstDebugTimeUs();
+                  WSTDBG("eglSwap: marked nw %p dirty swap#%llu", nwIter, gDbgSwapOk);
+               }
+               else if ( result == EGL_TRUE )
+               {
+                  WSTDBG("eglSwap: nw %p swap ok but window closing, not marked dirty", nwIter);
                }
                nwIter->swapInProgress= false;
+               gDbgLastSwapReturnUs= wstDebugTimeUs();
             }
             else
             {
@@ -7911,6 +7992,8 @@ EGLAPI EGLBoolean eglSwapBuffers( EGLDisplay dpy, EGLSurface surface )
          }
          else
          {
+            WSTDBG("eglSwap: no matching nw for surface %p (master %d), swap bypasses refresh lock",
+                   surface, (gCtx && gCtx->isMaster) ? 1 : 0);
             pthread_mutex_unlock( &gMutex );
             result= gRealEGLSwapBuffers( dpy, surface );
          }
@@ -8616,6 +8699,8 @@ void* WstGLCreateNativeWindow( WstGLCtx *ctx, int x, int y, int width, int heigh
             {
                ctx->modeNext= ctx->modeCurrent;
             }
+            WSTDBG("createWindow: nw %p gs %p %dx%d plane %p haveAtomic %d modeSetPending %d",
+                   nwItem, nativeWindow, width, height, nwItem->windowPlane, ctx->haveAtomic, modeSetPending);
             pthread_mutex_unlock( &gMutex );
          }
       }
@@ -8651,10 +8736,14 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
             {
                #ifdef USE_REFRESH_LOCK
                nwIter->refreshClosing= true;
+               WSTDBG("destroyWindow: enter nw %p users %u dirty %d swapInProgress %d bo %p fbId %u prevBo %p",
+                      nwIter, nwIter->refreshUsers, nwIter->dirty, nwIter->swapInProgress,
+                      nwIter->bo, nwIter->fbId, nwIter->prevBo);
                pthread_cond_broadcast( &nwIter->condRefresh );
                if ( nwIter->refreshUsers )
                {
                   NativeWindowItem *nwScan;
+                  long long dbgDestroyWaitStartUs= wstDebugTimeUs();
                   TRACE3("waiting for nw %p refresh users %d to finish",
                          nwIter, nwIter->refreshUsers);
 
@@ -8662,7 +8751,8 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
                   {
                      pthread_cond_wait( &nwIter->condRefresh, &gMutex );
                   }
-                  WSTDBG("destroyWindow: nw %p refresh users drained", nwIter);
+                  WSTDBG("destroyWindow: nw %p refresh users drained waitUs %lld", nwIter,
+                         wstDebugTimeUs() - dbgDestroyWaitStartUs);
 
                   // The gMutex may have been unlocked waiting for the refresh to finish,
                   // which meant the ctx->nwFirst list could have been modified.  So we
@@ -8683,6 +8773,12 @@ void WstGLDestroyNativeWindow( WstGLCtx *ctx, void *nativeWindow )
                   nwIter->prevFbId= 0;
                }
                nwIter->nativeWindow= 0;
+               pthread_mutex_lock( &resMutex );
+               WSTDBG("destroyWindow: nw %p unlinking, outstanding graphics bo %d fb %d (cur bo %p fb %u not released here), swaps ok/fail %llu/%llu presents %llu",
+                      nwIter, gResources ? gResources->boGraphicsCount : -1,
+                      gResources ? gResources->fbGraphicsCount : -1,
+                      nwIter->bo, nwIter->fbId, gDbgSwapOk, gDbgSwapFail, gDbgPresent);
+               pthread_mutex_unlock( &resMutex );
                if ( nwIter->windowPlane )
                {
                   wstOverlayFree( &ctx->overlayPlanes, nwIter->windowPlane );
